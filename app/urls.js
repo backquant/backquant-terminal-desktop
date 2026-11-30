@@ -5,7 +5,8 @@ const DOCS_URL = 'https://backquant.com/documentation';
 
 // OAuth sign-in returns here: the sign-in provider sends the browser back to this
 // local address, and the app hands the result to its window.
-const LOOPBACK_PORT = 47821;
+// A development run (electron ., never the installed app) may move it, so tests can run beside an installed copy.
+const LOOPBACK_PORT = (process.defaultApp && Number(process.env.BQ_DEV_LOOPBACK_PORT)) || 47821;
 const LOOPBACK_CALLBACK = `http://127.0.0.1:${LOOPBACK_PORT}/callback`;
 
 const IN_APP_DOMAINS = [

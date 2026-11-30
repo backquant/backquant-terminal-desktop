@@ -29,11 +29,13 @@ const {
   ipcMain,
   Notification,
   Tray,
+  WebContentsView,
   nativeImage,
   powerSaveBlocker,
   screen,
   session,
   shell,
+  webContents: allWebContents,
 } = require('electron');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -56,6 +58,7 @@ const { fitBounds } = require('./bounds');
 const { openKind } = require('./windows');
 const { leaveQuestion } = require('./leave');
 const { WalletRelay, createWalletRoutes, walletOriginAllowed } = require('./wallet');
+const { barDelayMs, barText } = require('./walletBar');
 
 const APP_NAME = 'BackQuant Terminal';
 const IS_WIN = process.platform === 'win32';
@@ -163,16 +166,105 @@ function signInFailed(message) {
 // The browser wallet relay (wallet.js), served on the same loopback
 // ---------------------------------------------------------------------------
 
+// ---- The "Waiting for your browser wallet" bar: along the bottom of the window that asked, while a request waits,
+// with Open the page again and Cancel, so nobody waits out a request's 2 minutes. Its own view, not the page's. ----
+
+const BAR_HEIGHT = 44;
+let bar = null; // { view, win, shown }
+let barTimer = null;
+
+function layoutBar() {
+  if (!bar || bar.win.isDestroyed()) return;
+  const [width, height] = bar.win.getContentSize();
+  bar.view.setBounds({ x: 0, y: Math.max(0, height - BAR_HEIGHT), width, height: BAR_HEIGHT });
+}
+
+/** Take the bar down for good (it moves to another window, or its window closed): nothing of it is left behind. */
+function destroyBar() {
+  if (!bar) return;
+  const old = bar;
+  bar = null;
+  if (!old.win.isDestroyed()) {
+    if (old.shown) old.win.contentView.removeChildView(old.view);
+    old.win.removeListener('resize', layoutBar);
+  }
+  if (!old.view.webContents.isDestroyed()) old.view.webContents.close();
+}
+
+function barFor(win) {
+  if (bar && bar.win === win && !bar.view.webContents.isDestroyed()) return bar;
+  destroyBar();
+  const view = new WebContentsView({
+    webPreferences: { preload: path.join(__dirname, 'wallet-bar-preload.js'), sandbox: true, contextIsolation: true, nodeIntegration: false },
+  });
+  view.setBackgroundColor('#16161a');
+  // The bar's page is the app's own file: it goes nowhere and opens nothing.
+  view.webContents.on('will-navigate', (e) => e.preventDefault());
+  view.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  const ready = view.webContents.loadFile(path.join(__dirname, 'wallet-bar.html')).catch(() => {});
+  bar = { view, win, shown: false, ready };
+  win.on('resize', layoutBar);
+  win.once('closed', () => {
+    if (bar && bar.win === win) destroyBar();
+  });
+  return bar;
+}
+
+function showBar(win, status) {
+  if (win.isDestroyed()) return;
+  const b = barFor(win);
+  if (!b.shown) {
+    win.contentView.addChildView(b.view);
+    b.shown = true;
+  }
+  layoutBar();
+  b.ready.then(() => {
+    if (!b.view.webContents.isDestroyed()) b.view.webContents.send('bq-wallet-bar-state', { text: barText(status) });
+  });
+}
+
+function hideBar() {
+  clearTimeout(barTimer);
+  if (!bar) return;
+  if (bar.shown && !bar.win.isDestroyed()) bar.win.contentView.removeChildView(bar.view);
+  bar.shown = false;
+}
+
+function onWalletStatus(status) {
+  clearTimeout(barTimer);
+  if (!status) return hideBar();
+  const owner = status.owner != null ? allWebContents.fromId(status.owner) : null;
+  const win = owner && !owner.isDestroyed() ? BrowserWindow.fromWebContents(owner) : null;
+  if (!win || win.isDestroyed()) return hideBar();
+  if (bar && bar.shown && bar.win === win) return showBar(win, status);
+  barTimer = setTimeout(() => {
+    const now = walletRelay.status();
+    if (now) showBar(win, now);
+  }, barDelayMs(status));
+  return undefined;
+}
+
+ipcMain.on('bq-wallet-bar', (event, action) => {
+  // Only the bar's own view, never a page.
+  if (!bar || event.sender !== bar.view.webContents) return;
+  if (action === 'cancel') {
+    logEvent('wallet-cancelled-in-app');
+    walletRelay.cancel('You cancelled it in BackQuant Terminal.');
+  } else if (action === 'reopen') {
+    logEvent('wallet-page-reopened');
+    walletRelay.reopen();
+  }
+});
+
 const walletRelay = new WalletRelay({
+  onStatus: onWalletStatus,
   openPage: (url) => {
     logEvent('wallet-page-opened');
     openExternal(url);
     notify('Continue in your browser', 'Your browser opened a page for your wallet. Approve the request there.');
   },
-  onWaiting: (method) => {
-    logEvent('wallet-request', { method });
-    notify('Continue in your browser', 'A wallet request is waiting on the BackQuant page in your browser.');
-  },
+  // The app's bar says it (onWalletStatus): no notification for every request.
+  onWaiting: (method) => logEvent('wallet-request', { method }),
 });
 
 ipcMain.handle('bq-wallet:request', (event, args) => {
@@ -182,7 +274,7 @@ ipcMain.handle('bq-wallet:request', (event, args) => {
     return { ok: false, error: { code: 4900, message: `${APP_NAME} could not open its local port, so it cannot reach your browser wallet. Quit the app and open it again.` } };
   }
   const method = typeof args?.method === 'string' ? args.method : '';
-  return walletRelay.request(method, args?.params);
+  return walletRelay.request(method, args?.params, event.sender.id);
 });
 
 function startLoopback() {

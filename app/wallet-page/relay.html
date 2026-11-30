@@ -23,6 +23,7 @@
     <h2>Choose your wallet</h2>
     <p id="wallets-note">The wallets in this browser:</p>
     <div id="wallet-list"></div>
+    <div class="actions"><button id="wallets-cancel" type="button">Cancel</button></div>
   </section>
 
   <section id="nowallet" class="card" hidden>
@@ -35,9 +36,11 @@
     <p id="req-what"></p>
     <dl id="req-fields"></dl>
     <p class="muted">Requested by the BackQuant desktop app. Your wallet shows the full request before you approve it.</p>
+    <p id="req-wallet" class="muted"></p>
     <div class="actions">
       <button id="approve" type="button" class="primary">Continue in wallet</button>
-      <button id="decline" type="button">Decline</button>
+      <button id="other" type="button">Use a different wallet</button>
+      <button id="decline" type="button">Cancel</button>
     </div>
   </section>
 

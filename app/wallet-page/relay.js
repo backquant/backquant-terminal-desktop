@@ -20,6 +20,8 @@
   var current = null;   // the request on screen
   var countdown = null;
   var gone = false;
+  // Each ask of a wallet; a newer one (another wallet chosen, a cancel) makes an older one's late answer void.
+  var gen = 0;
 
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 
@@ -52,11 +54,15 @@
     });
   }
 
-  function chooseWallet() {
-    if (chosen) return Promise.resolve(chosen);
-    if (wallets.length === 1) { chosen = wallets[0]; return Promise.resolve(chosen); }
+  // The wallet to ask: the one chosen already, the only one, or the trader's pick. `again`: they asked to choose
+  // again, so the list shows even for one. Resolves 'cancel' when they cancel from the list.
+  function chooseWallet(again) {
+    if (chosen && !again) return Promise.resolve(chosen);
+    if (wallets.length === 1 && !again) { chosen = wallets[0]; return Promise.resolve(chosen); }
     if (!wallets.length) return Promise.resolve(null);
     return new Promise(function (resolve) {
+      $('wallets-note').textContent = wallets.length === 1 ? 'The one wallet found in this browser:' : 'The wallets in this browser:';
+      $('wallets-cancel').onclick = function () { resolve('cancel'); };
       var list = $('wallet-list');
       list.textContent = '';
       wallets.forEach(function (w) {
@@ -137,8 +143,9 @@
     }
   }
 
-  function render(req) {
+  function render(req, wallet) {
     var d = describe(req);
+    $('req-wallet').textContent = 'Wallet: ' + wallet.name;
     $('req-title').textContent = d.title;
     $('req-what').textContent = d.what;
     var dl = $('req-fields');
@@ -157,6 +164,7 @@
     tick();
     countdown = setInterval(tick, 1000);
     $('approve').disabled = false;
+    $('other').disabled = false;
     $('decline').disabled = false;
     show('request');
   }
@@ -181,10 +189,15 @@
   }
 
   function finish(req, body) {
-    clearInterval(countdown);
-    if (current && current.id === req.id) current = null;
+    // A late answer for a request that has ended in the app must not cover the one now on screen.
+    var onScreen = !current || current.id === req.id;
+    if (onScreen) {
+      clearInterval(countdown);
+      current = null;
+    }
     body.id = req.id;
     return post(body).then(function (taken) {
+      if (!onScreen) return;
       $('idle-title').textContent = taken ? 'Done' : 'This request had already ended';
       $('idle-text').textContent = taken
         ? 'Go back to BackQuant Terminal. Keep this page open: the next request appears here.'
@@ -194,35 +207,58 @@
   }
 
   function ask(req, wallet) {
+    var g = ++gen;
     return wallet.provider.request({ method: req.method, params: req.params }).then(
-      function (result) { return finish(req, { result: result === undefined ? null : result }); },
-      function (failure) { return finish(req, { error: errorOf(failure) }); }
+      function (result) { return g === gen ? finish(req, { result: result === undefined ? null : result }) : undefined; },
+      function (failure) { return g === gen ? finish(req, { error: errorOf(failure) }) : undefined; }
     );
   }
 
-  function handle(req) {
+  // Cancel: the request ends now, in the app too (a decline), whatever the wallet does later.
+  function cancelRequest(req) {
+    gen++;
+    $('approve').disabled = true;
+    $('other').disabled = true;
+    $('decline').disabled = true;
+    return finish(req, { error: { code: 4001, message: 'You cancelled it in your browser.' } });
+  }
+
+  // Another wallet for the same request: wallets found again (one may have just been unlocked or installed), the
+  // trader picks, and the request is shown for that one. An answer from the wallet left behind is ignored.
+  function useDifferentWallet(req) {
+    gen++;
+    chosen = null;
+    $('idle-title').textContent = 'Looking for wallets';
+    $('idle-text').textContent = 'Finding the wallets in this browser.';
+    show('idle');
+    return discover().then(function (found) {
+      wallets = found;
+      if (current && current.id === req.id) return handle(req, true);
+      return undefined;
+    });
+  }
+
+  function handle(req, again) {
+    // A new request on screen: whatever the wallet answers for an older one is void.
+    if (!current || current.id !== req.id) gen++;
     current = req;
-    return chooseWallet().then(function (wallet) {
+    return chooseWallet(again).then(function (wallet) {
       if (!current || current.id !== req.id) return undefined;
+      if (wallet === 'cancel') return cancelRequest(req);
       if (!wallet) {
         show('nowallet');
         return finish(req, { error: { code: 4900, message: 'No browser wallet was found in your default browser.' } }).then(function () { show('nowallet'); });
       }
       if (req.method === 'eth_chainId') return ask(req, wallet);
-      render(req);
-      return new Promise(function (resolve) {
-        $('approve').onclick = function () {
-          $('approve').disabled = true;
-          $('decline').disabled = true;
-          $('req-what').textContent = 'Approve or reject it in your wallet.';
-          ask(req, wallet).then(resolve);
-        };
-        $('decline').onclick = function () {
-          $('approve').disabled = true;
-          $('decline').disabled = true;
-          finish(req, { error: { code: 4001, message: 'You declined it in your browser.' } }).then(resolve);
-        };
-      });
+      render(req, wallet);
+      $('approve').onclick = function () {
+        $('approve').disabled = true;
+        $('req-what').textContent = 'Approve or reject it in ' + wallet.name + '. Picked the wrong wallet, or closed it? Use a different wallet, or Cancel.';
+        ask(req, wallet);
+      };
+      $('other').onclick = function () { useDifferentWallet(req); };
+      $('decline').onclick = function () { cancelRequest(req); };
+      return undefined;
     });
   }
 

@@ -16,7 +16,9 @@ on BackQuant's servers; nothing runs locally.
 - **Pop-out panels** open as real windows; **downloads** go to your Downloads folder.
 - **Browser wallet.** Exchanges you connect with a wallet (MetaMask, Rabby, Phantom...) use the
   wallet in your default browser: the app opens a page there for each approval, shows what is
-  asked, and your wallet answers. The trading key stays in the app.
+  asked, and your wallet answers. The trading key stays in the app. Picked the wrong
+  wallet or closed the page? Choose another wallet or cancel there, or cancel from the bar
+  at the bottom of the app: nothing waits.
 - **Updates.** When a new version is out, it tells you. On Windows (and a signed Mac build),
   Update Now installs it and restarts the app; otherwise it opens the download. If something is
   still running in the terminal (an algo, a watched stop), the app asks before it quits,
