@@ -56,3 +56,18 @@ test('release notes become plain text', () => {
   assert.strictEqual(plainNotes(null), '');
   assert.strictEqual(plainNotes('**Plain** markdown'), '**Plain** markdown');
 });
+
+const { policyVerdict } = require('./update');
+
+test('release policy: a listed version or one below the minimum is withdrawn', () => {
+  assert.equal(policyVerdict({ blocked: [], minimum: '0.0.0' }, '0.4.0'), null);
+  assert.ok(policyVerdict({ blocked: ['0.4.0'] }, '0.4.0'));
+  assert.ok(policyVerdict({ blocked: ['v0.4.0'] }, '0.4.0'));
+  assert.ok(policyVerdict({ minimum: '0.4.1' }, '0.4.0'));
+  assert.equal(policyVerdict({ minimum: '0.4.0' }, '0.4.0'), null);
+  assert.equal(policyVerdict({ blocked: ['0.4.0'], message: 'Install 0.4.1: it fixes sign-in.' }, '0.4.0').message, 'Install 0.4.1: it fixes sign-in.');
+});
+
+test('release policy: missing or malformed withdraws nothing', () => {
+  for (const p of [null, undefined, 'x', [], { blocked: 'all' }, { minimum: 'latest' }, { minimum: 5 }]) assert.equal(policyVerdict(p, '0.4.0'), null, JSON.stringify(p));
+});

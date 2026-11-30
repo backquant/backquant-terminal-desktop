@@ -14,9 +14,15 @@ on BackQuant's servers; nothing runs locally.
 - **Sign in as usual.** Email, Google, GitHub or Discord. Social sign-in opens in your
   default browser and returns to the app.
 - **Pop-out panels** open as real windows; **downloads** go to your Downloads folder.
-- **Updates.** When a new version is out, it tells you. On Windows, Update Now installs it
-  and restarts the app; on macOS it opens the download.
-- **Crash recovery.** If the terminal page stops unexpectedly, the app reloads it.
+- **Browser wallet.** Exchanges you connect with a wallet (MetaMask, Rabby, Phantom...) use the
+  wallet in your default browser: the app opens a page there for each approval, shows what is
+  asked, and your wallet answers. The trading key stays in the app.
+- **Updates.** When a new version is out, it tells you. On Windows (and a signed Mac build),
+  Update Now installs it and restarts the app; otherwise it opens the download. If something is
+  still running in the terminal (an algo, a watched stop), the app asks before it quits,
+  reloads or restarts for an update.
+- **Crash recovery.** If the terminal page stops unexpectedly, the app reloads it. If the
+  connection drops while it loads, it keeps trying by itself.
 
 ## Install
 
@@ -42,7 +48,7 @@ Uninstall from Settings > Apps like any other app. Requires Windows 10 or 11 (64
 
 ```
 npm install
-npm test           # URL and update rules
+npm test           # the app's rules (URLs, updates, windows, the wallet relay, releases)
 npm run dist       # on a Mac:     release/BackQuant-Terminal.dmg
 npm run dist:win   # on Windows:   release/BackQuant-Terminal-Setup.exe
 ```
@@ -52,17 +58,16 @@ npm run dist:win   # on Windows:   release/BackQuant-Terminal-Setup.exe
 in `build/dmg-design/background.html` (re-render with `node build/dmg-design/render.mjs`).
 The app is ad-hoc signed by `build/after-pack.js`.
 
-**Releases:** tag `vX.Y.Z` and upload `BackQuant-Terminal.dmg`, `BackQuant-Terminal-Setup.exe`,
-its `.blockmap` and `latest.yml` (all from `release/`). Windows updates itself from
-`latest.yml`, which carries the installer's checksum: a release without it is invisible
-to the Windows app.
+**Releases:** see [SIGNING.md](SIGNING.md). A tag `vX.Y.Z` on main builds both installers into a
+draft release (the **Release** workflow), signs them when the signing secrets are set, and checks
+the draft has every file; a person publishes it. Windows updates itself from `latest.yml` (and a
+signed Mac build from `latest-mac.yml`), offered first to a share of installs (staged rollout).
+A version withdrawn after release goes in `release-policy.json`.
 
-**Windows:** build the installer on Windows (the NSIS installer compiler does not run on
-Apple Silicon), or run the **Build Windows installer** workflow in the Actions tab with the
-release tag: it builds on a Windows runner and attaches the installer, its `.blockmap` and
-`latest.yml` to that release. `build/after-pack.js` stamps the app's icon and version details into
-`BackQuant Terminal.exe`. On a Mac you can still build a portable zip of the Windows app:
-`npx electron-builder --win zip --x64`.
+**Windows:** the installer is built on Windows (the NSIS installer compiler does not run on
+Apple Silicon): the release workflow does it on a Windows runner. `build/after-pack.js` stamps
+the app's icon and version details into `BackQuant Terminal.exe`. On a Mac you can still build
+a portable zip of the Windows app: `npx electron-builder --config electron-builder.config.js --win zip --x64`.
 
 Icons: `build/icon-win.png` / `build/icon-win.ico` and the tray icons in `app/` come from
 `build/win-icons/` (`node build/win-icons/render.mjs`, then `node build/win-icons/make-ico.mjs`).

@@ -10,6 +10,9 @@
 
 const RELEASES_API = 'https://api.github.com/repos/backquant/backquant-terminal-desktop/releases/latest';
 const RELEASES_PAGE = 'https://github.com/backquant/backquant-terminal-desktop/releases/latest';
+// Versions withdrawn after release (a bad build): release-policy.json in this repo's main branch, read at start and
+// with every update check. A listed version, or one below `minimum`, is told to update.
+const POLICY_URL = 'https://raw.githubusercontent.com/backquant/backquant-terminal-desktop/main/release-policy.json';
 
 /** Compare dotted versions ("0.3.10" > "0.3.9"). A leading "v" is ignored. */
 function compareVersions(a, b) {
@@ -63,4 +66,25 @@ function plainNotes(notes) {
     .trim();
 }
 
-module.exports = { RELEASES_API, RELEASES_PAGE, compareVersions, newerRelease, fetchLatest, plainNotes };
+async function fetchPolicy(fetchImpl = fetch) {
+  const res = await fetchImpl(POLICY_URL, { headers: { 'User-Agent': 'BackQuantDesktop' }, cache: 'no-store', signal: AbortSignal.timeout(10_000) });
+  if (!res.ok) throw new Error(`release policy: HTTP ${res.status}`);
+  return res.json();
+}
+
+/**
+ * Whether this version has been withdrawn: { message } when it is listed in `blocked` or is below `minimum`, else
+ * null. A policy that is missing or malformed withdraws nothing.
+ */
+function policyVerdict(policy, version) {
+  if (!policy || typeof policy !== 'object') return null;
+  const blocked = Array.isArray(policy.blocked) ? policy.blocked.map((v) => String(v).replace(/^v/, '')) : [];
+  const minimum = typeof policy.minimum === 'string' && /^v?\d+(\.\d+)*$/.test(policy.minimum) ? policy.minimum : null;
+  const listed = blocked.includes(String(version).replace(/^v/, ''));
+  const below = minimum != null && compareVersions(version, minimum) < 0;
+  if (!listed && !below) return null;
+  const said = typeof policy.message === 'string' ? policy.message.trim().slice(0, 400) : '';
+  return { message: said || 'This version has a known problem. Install the latest version.' };
+}
+
+module.exports = { POLICY_URL, RELEASES_API, RELEASES_PAGE, compareVersions, newerRelease, fetchLatest, fetchPolicy, plainNotes, policyVerdict };

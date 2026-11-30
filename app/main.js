@@ -16,16 +16,22 @@
 //     macOS gets a notice (update.js)
 //   * freezes and crashed processes are logged, with memory every few minutes, and
 //     Help > Save Diagnostics writes it all to one file to send us (diag.js)
+//   * a page that asks before it closes (work still running in it) is asked about in a dialog
+//     (leave.js), where Electron would otherwise silently keep it open
+//   * the terminal's own pages opened from it open as app windows (windows.js)
+//   * the trader's browser wallet answers the trading site's wallet requests (wallet.js)
 
 const {
   app,
   BrowserWindow,
   Menu,
   dialog,
+  ipcMain,
   Notification,
   Tray,
   nativeImage,
   powerSaveBlocker,
+  screen,
   session,
   shell,
 } = require('electron');
@@ -41,10 +47,15 @@ const {
   isOAuthAuthorize,
   rewriteRedirect,
 } = require('./urls');
-const { PendingSignIns, createHandler, newNonce } = require('./callback');
+const { PendingSignIns, createHandler, hostAllowed, newNonce } = require('./callback');
 const { afterCrash } = require('./crash');
 const { DiagLog, durationText, summarizeMetrics } = require('./diag');
-const { RELEASES_PAGE, compareVersions, fetchLatest, newerRelease, plainNotes } = require('./update');
+const { RELEASES_PAGE, compareVersions, fetchLatest, fetchPolicy, newerRelease, plainNotes, policyVerdict } = require('./update');
+const { readState: readStateFile, writeState: writeStateFile } = require('./state');
+const { fitBounds } = require('./bounds');
+const { openKind } = require('./windows');
+const { leaveQuestion } = require('./leave');
+const { WalletRelay, createWalletRoutes, walletOriginAllowed } = require('./wallet');
 
 const APP_NAME = 'BackQuant Terminal';
 const IS_WIN = process.platform === 'win32';
@@ -67,7 +78,12 @@ const METRICS_EVERY_MS = 5 * 60 * 1000;
 let mainWindow = null;
 let tray = null;
 let quitting = false;
+// Every window has let go (leaveAllWindows): a quit goes ahead without asking.
+let quitReady = false;
+let quitAsking = null;
 let loopbackOk = false;
+// Why the main page is being left right now, when the app itself is leaving it: { reason, onCancel }.
+let leaving = null;
 // The sign-ins waiting for the browser to come back (callback.js).
 const pendings = new PendingSignIns();
 
@@ -80,20 +96,11 @@ function statePath() {
 }
 
 function readState() {
-  try {
-    return JSON.parse(fs.readFileSync(statePath(), 'utf8'));
-  } catch {
-    return {};
-  }
+  return readStateFile(statePath());
 }
 
 function writeState(patch) {
-  try {
-    fs.mkdirSync(path.dirname(statePath()), { recursive: true });
-    fs.writeFileSync(statePath(), JSON.stringify({ ...readState(), ...patch }));
-  } catch (e) {
-    console.error('[backquant] could not save state:', e);
-  }
+  writeStateFile(statePath(), patch);
 }
 
 // ---------------------------------------------------------------------------
@@ -152,9 +159,52 @@ function signInFailed(message) {
   showMain();
 }
 
+// ---------------------------------------------------------------------------
+// The browser wallet relay (wallet.js), served on the same loopback
+// ---------------------------------------------------------------------------
+
+const walletRelay = new WalletRelay({
+  openPage: (url) => {
+    logEvent('wallet-page-opened');
+    openExternal(url);
+    notify('Continue in your browser', 'Your browser opened a page for your wallet. Approve the request there.');
+  },
+  onWaiting: (method) => {
+    logEvent('wallet-request', { method });
+    notify('Continue in your browser', 'A wallet request is waiting on the BackQuant page in your browser.');
+  },
+});
+
+ipcMain.handle('bq-wallet:request', (event, args) => {
+  const origin = event.senderFrame?.origin;
+  if (!walletOriginAllowed(origin)) return { ok: false, error: { code: 4100, message: 'Not available on this page.' } };
+  if (!loopbackOk) {
+    return { ok: false, error: { code: 4900, message: `${APP_NAME} could not open its local port, so it cannot reach your browser wallet. Quit the app and open it again.` } };
+  }
+  const method = typeof args?.method === 'string' ? args.method : '';
+  return walletRelay.request(method, args?.params);
+});
+
 function startLoopback() {
   return new Promise((resolve) => {
-    const server = http.createServer(createHandler({ pendings, onDeliver: deliverSignIn, onFailed: signInFailed }));
+    const signIn = createHandler({ pendings, onDeliver: deliverSignIn, onFailed: signInFailed });
+    const wallet = createWalletRoutes({ relay: walletRelay });
+    const server = http.createServer((req, res) => {
+      // Addressed to the loopback by its own name only (DNS rebinding gets nothing).
+      if (!hostAllowed(req.headers.host)) {
+        res.writeHead(421, { 'Cache-Control': 'no-store' });
+        return res.end();
+      }
+      let url;
+      try {
+        url = new URL(req.url || '/', `http://127.0.0.1:${LOOPBACK_PORT}`);
+      } catch {
+        res.writeHead(400);
+        return res.end();
+      }
+      if (wallet(req, res, url)) return undefined;
+      return signIn(req, res);
+    });
     server.once('error', (e) => {
       console.error(`[backquant] port ${LOOPBACK_PORT} unavailable, OAuth sign-in stays in-window:`, e.message);
       resolve(false);
@@ -232,45 +282,66 @@ function setAutostart(on) {
 }
 
 // ---------------------------------------------------------------------------
-// Updates: Windows installs them, macOS gets a notice (see update.js)
+// Updates: Windows (and a signed macOS build) install them; an unsigned macOS
+// build gets a notice (see update.js)
 // ---------------------------------------------------------------------------
 
 const UPDATE_CHECK_EVERY_MS = 6 * 60 * 60 * 1000;
 // A dialog is open or an update is downloading: no second check meanwhile.
 let updateBusy = false;
-let winUpdater = null;
+let selfUpdater = null;
+// A downloaded update the trader chose to install later: it installs when the app quits.
+let updateWaiting = null;
 
-function windowsUpdater() {
-  if (!winUpdater) {
-    winUpdater = require('electron-updater').autoUpdater;
-    // Nothing downloads or installs until the user says Update Now.
-    winUpdater.autoDownload = false;
-    winUpdater.autoInstallOnAppQuit = false;
+/** Whether this build installs its own updates: Windows always; macOS only when the build is signed (Apple's
+ *  updater takes only a signed app), which the signed build records in its package.json (electron-builder.config.js). */
+function installsUpdates() {
+  if (IS_WIN) return true;
+  if (process.platform !== 'darwin') return false;
+  try {
+    return require('../package.json').bqSelfUpdate === true;
+  } catch {
+    return false;
   }
-  return winUpdater;
+}
+
+function updater() {
+  if (!selfUpdater) {
+    selfUpdater = require('electron-updater').autoUpdater;
+    // Nothing downloads or installs until the user says Update Now.
+    selfUpdater.autoDownload = false;
+    selfUpdater.autoInstallOnAppQuit = false;
+    // Failures also come back from the calls themselves; this only keeps one from reaching the error box.
+    selfUpdater.on('error', (e) => logEvent('update-error', { message: String(e?.message ?? e).slice(0, 300) }));
+  }
+  return selfUpdater;
 }
 
 /** The newer version, or null. Throws when the check itself fails. */
 async function latestUpdate() {
-  if (IS_WIN) {
-    const info = (await windowsUpdater().checkForUpdates())?.updateInfo;
+  if (installsUpdates()) {
+    const result = await updater().checkForUpdates();
+    // Not offered to this install (a staged rollout not yet reaching it): nothing to say, and nothing to download.
+    if (!result?.isUpdateAvailable) return null;
+    const info = result.updateInfo;
     if (!info || compareVersions(info.version, app.getVersion()) <= 0) return null;
     return { version: info.version, url: RELEASES_PAGE, notes: plainNotes(info.releaseNotes) };
   }
   return newerRelease(await fetchLatest(), app.getVersion(), process.platform);
 }
 
-/** Windows: download the installer (checked against the release's sha512), run it
- *  silently and restart. A failure offers the download page instead. */
-async function installWindowsUpdate(update) {
-  const updater = windowsUpdater();
+/** Download the update (checked against the release's sha512, and on a signed build its publisher), then install
+ *  it silently and restart, once the terminal page has let go (leaveTerminal). A failure offers the download page. */
+async function installUpdate(update) {
+  const up = updater();
   const progress = (p) => mainWindow?.setProgressBar(Math.min(1, Math.max(0, (p.percent || 0) / 100)));
   notify(`Updating ${APP_NAME}`, `Downloading ${update.version}. The app restarts by itself when it is ready.`);
-  updater.on('download-progress', progress);
+  up.on('download-progress', progress);
   try {
-    await updater.downloadUpdate();
+    await up.downloadUpdate();
   } catch (e) {
     console.error('[backquant] update download failed:', e.message);
+    logEvent('update-download-failed', { version: update.version, message: String(e?.message ?? e).slice(0, 300) });
     const { response } = await dialog.showMessageBox({
       type: 'warning',
       message: 'Could not install the update',
@@ -282,15 +353,90 @@ async function installWindowsUpdate(update) {
     if (response === 0) openExternal(RELEASES_PAGE);
     return;
   } finally {
-    updater.removeListener('download-progress', progress);
+    up.removeListener('download-progress', progress);
     mainWindow?.setProgressBar(-1);
   }
-  // Silent install, then start the new version.
-  updater.quitAndInstall(true, true);
+  await installDownloaded(update.version);
+}
+
+/** Install a downloaded update now, unless the terminal page has work running and the trader chooses Later: then
+ *  it installs when the app next quits. */
+async function installDownloaded(version) {
+  const up = updater();
+  if (!(await leaveAllWindows('update'))) {
+    up.autoInstallOnAppQuit = true;
+    updateWaiting = version;
+    notify(`${APP_NAME} ${version} is ready`, 'It installs the next time you quit the app.');
+    rebuildMenus();
+    return;
+  }
+  logEvent('update-install', { version });
+  // Every window has let go: the quit the installer makes goes ahead without asking again.
+  quitReady = true;
+  // Silent install, then start the new version. Should the installer not take over, the terminal comes back.
+  setTimeout(() => {
+    if (mainWindow && !mainWindow.isDestroyed() && isStartPage(mainWindow.webContents.getURL())) {
+      logEvent('update-install-did-not-start', { version });
+      quitReady = false;
+      quitting = false;
+      mainWindow.loadURL(HOME_URL);
+    }
+  }, 90_000);
+  up.quitAndInstall(true, true);
+}
+
+// ---------------------------------------------------------------------------
+// A version withdrawn after release (update.js release policy)
+// ---------------------------------------------------------------------------
+
+let policyShown = false;
+
+async function checkPolicy() {
+  if (policyShown) return;
+  let verdict;
+  try {
+    verdict = policyVerdict(await fetchPolicy(), app.getVersion());
+  } catch (e) {
+    logEvent('policy-check-failed', { message: String(e?.message ?? e).slice(0, 200) });
+    return;
+  }
+  if (!verdict || policyShown) return;
+  policyShown = true;
+  logEvent('version-withdrawn', { version: app.getVersion() });
+  const { response } = await dialog.showMessageBox({
+    type: 'warning',
+    message: `Please update ${APP_NAME}`,
+    detail: `Version ${app.getVersion()}: ${verdict.message}`,
+    buttons: ['Update', 'Later'],
+    defaultId: 0,
+    cancelId: 1,
+  });
+  if (response !== 0) return;
+  if (installsUpdates()) {
+    try {
+      const update = await latestUpdate();
+      if (update) return installUpdate(update);
+    } catch {
+      // Falls through to the download page.
+    }
+  }
+  openExternal(RELEASES_PAGE);
 }
 
 async function checkForUpdates({ manual = false } = {}) {
   if (updateBusy) return;
+  // Downloaded already, waiting for the trader: asked again only by hand.
+  if (updateWaiting) {
+    if (manual) {
+      updateBusy = true;
+      try {
+        await installDownloaded(updateWaiting);
+      } finally {
+        updateBusy = false;
+      }
+    }
+    return;
+  }
   updateBusy = true;
   try {
     let update;
@@ -321,16 +467,16 @@ async function checkForUpdates({ manual = false } = {}) {
       message: `${APP_NAME} ${update.version} is available`,
       detail:
         `You have ${app.getVersion()}. ` +
-        (IS_WIN
+        (installsUpdates()
           ? 'Update Now downloads it, installs it and restarts the app, in about a minute.'
           : 'Download the new version, then drag it into Applications to replace this one.') +
         notes,
-      buttons: [IS_WIN ? 'Update Now' : 'Download', 'Later', 'Skip This Version'],
+      buttons: [installsUpdates() ? 'Update Now' : 'Download', 'Later', 'Skip This Version'],
       defaultId: 0,
       cancelId: 1,
     });
     if (response === 0) {
-      if (IS_WIN) await installWindowsUpdate(update);
+      if (installsUpdates()) await installUpdate(update);
       else openExternal(update.url);
     } else if (response === 2) {
       writeState({ skippedVersion: update.version });
@@ -371,7 +517,7 @@ async function saveDiagnostics() {
   const report = [
     `${APP_NAME} ${app.getVersion()}  Electron ${process.versions.electron}  Chrome ${process.versions.chrome}`,
     `${process.platform} ${os.release()} ${process.arch}, ${Math.round(os.totalmem() / 1024 ** 3)} GB memory, up ${Math.round(process.uptime() / 60)} min`,
-    `Page: ${mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents.getURL() : '-'}`,
+    `Page: ${mainWindow && !mainWindow.isDestroyed() ? forLog(mainWindow.webContents.getURL()) : '-'}`,
     '',
     'GPU features:',
     JSON.stringify(app.getGPUFeatureStatus(), null, 2),
@@ -513,28 +659,174 @@ function hintStillRunning() {
   );
 }
 
+const WEB_PREFERENCES = {
+  contextIsolation: true,
+  sandbox: true,
+  nodeIntegration: false,
+  spellcheck: false,
+  // Alerts must keep arriving while the window is hidden.
+  backgroundThrottling: false,
+  // Offers the trading site (and only it) the browser wallet. Sandboxed: no Node in any page or frame.
+  preload: path.join(__dirname, 'preload.js'),
+  // The trading site's keys form can be framed inside the terminal: the preload runs in frames too.
+  nodeIntegrationInSubFrames: true,
+};
+
+const START_PAGE = path.join(__dirname, 'index.html');
+
+function isStartPage(url) {
+  return typeof url === 'string' && url.startsWith('file:');
+}
+
+/** A page that asks before it closes (beforeunload: the terminal does while an algo, a watched stop, a hedger or an
+ *  order on its way is running in it). Electron would silently keep the page; the app asks instead. */
+function askBeforeLeaving(win) {
+  win.webContents.on('will-prevent-unload', (event) => {
+    const reason = leaving?.reason ?? 'reload';
+    const q = leaveQuestion(reason, APP_NAME);
+    logEvent('page-asked-before-leaving', { reason });
+    const choice = dialog.showMessageBoxSync(win, {
+      type: 'warning',
+      message: q.message,
+      detail: q.detail,
+      buttons: q.buttons,
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+    });
+    if (choice === 0) {
+      // Go ahead: the page's beforeunload is overridden.
+      event.preventDefault();
+      return;
+    }
+    logEvent('page-kept', { reason });
+    // Kept: whoever was leaving the page (a quit, an update) hears so, and stops.
+    leaving?.onCancel?.();
+  });
+}
+
+/** Close an app window other than the main one, its page asked first (askBeforeLeaving): true once closed, false
+ *  when the trader kept it. */
+function closeAsking(win, reason) {
+  if (win.isDestroyed()) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    leaving = { reason, onCancel: () => resolve(false) };
+    win.once('closed', () => resolve(true));
+    win.close();
+  }).finally(() => {
+    leaving = null;
+  });
+}
+
+/** Let every window go before the app quits or restarts for an update: the other windows are closed, then the main
+ *  window is taken off the terminal, each page asked first if it has work running. False when the trader kept one
+ *  (the windows already closed stay closed; the main window keeps the terminal). */
+async function leaveAllWindows(reason) {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (win === mainWindow || win.isDestroyed()) continue;
+    if (!(await closeAsking(win, reason))) return false;
+  }
+  return leaveTerminal(reason);
+}
+
+/** Take the main window off the terminal page (to install an update): true once it has, false when the page has
+ *  work running and the trader chose to keep it. */
+function leaveTerminal(reason) {
+  if (!mainWindow || mainWindow.isDestroyed()) return Promise.resolve(true);
+  const wc = mainWindow.webContents;
+  if (isStartPage(wc.getURL())) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    leaving = { reason, onCancel: () => resolve(false) };
+    mainWindow.loadFile(START_PAGE, { hash: reason }).then(
+      () => resolve(true),
+      () => resolve(isStartPage(wc.getURL())),
+    );
+  }).finally(() => {
+    leaving = null;
+  });
+}
+
+/** Navigation and window rules for a window showing terminal pages (the main window, and the windows it opens):
+ *  OAuth sign-in goes to the browser, foreign sites too; window.open follows openKind (windows.js). */
+function guardWindow(win) {
+  const wc = win.webContents;
+  const guard = (e, url) => {
+    if (isOAuthAuthorize(url) && loopbackOk) {
+      e.preventDefault();
+      const nonce = newNonce();
+      const { browserUrl, original } = rewriteRedirect(url, nonce);
+      pendings.add(nonce, original ?? HOME_URL);
+      openExternal(browserUrl);
+      return;
+    }
+    if (!allowedInApp(url)) {
+      e.preventDefault();
+      openExternal(url);
+    }
+  };
+  wc.on('will-navigate', guard);
+  wc.on('will-redirect', guard);
+
+  // window.open / target=_blank. Pop-out panels open about:blank and render into it; the terminal's own pages
+  // (its keys page, a chart in a new window) open as app windows, with the app's sign-in and storage; every other
+  // link goes to the browser.
+  wc.setWindowOpenHandler(({ url }) => {
+    const kind = openKind(url);
+    if (kind === 'popout') {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: { backgroundColor: '#0b0b0c', webPreferences: { ...WEB_PREFERENCES } },
+      };
+    }
+    if (kind === 'app') {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          width: 1200,
+          height: 860,
+          minWidth: 480,
+          minHeight: 400,
+          backgroundColor: '#0b0b0c',
+          autoHideMenuBar: IS_WIN,
+          webPreferences: { ...WEB_PREFERENCES },
+        },
+      };
+    }
+    openExternal(url);
+    return { action: 'deny' };
+  });
+
+  wc.on('did-create-window', (child, details) => {
+    guardWindow(child);
+    askBeforeLeaving(child);
+    if (openKind(details.url) === 'popout') {
+      // Pop-out panels are drawn by the page that opened them; once their page process is gone they have nothing
+      // left to show.
+      child.webContents.on('render-process-gone', (_e, d) => {
+        if (d.reason !== 'clean-exit' && !child.isDestroyed()) child.close();
+      });
+    }
+  });
+}
+
 function createMainWindow(visible) {
   const saved = readState().bounds;
+  const primaryId = screen.getPrimaryDisplay().id;
+  const displays = screen.getAllDisplays();
+  // The main screen first (fitBounds sizes a window that is moved back to it).
+  const areas = [...displays.filter((d) => d.id === primaryId), ...displays.filter((d) => d.id !== primaryId)].map((d) => d.workArea);
+  const bounds = fitBounds(saved, areas, { width: 1440, height: 900 });
+  if (saved && bounds.x === undefined && saved.x !== undefined) logEvent('window-moved-on-screen', { saved: { x: saved.x, y: saved.y }, screens: areas.length });
   const win = new BrowserWindow({
     title: APP_NAME,
-    width: saved?.width ?? 1440,
-    height: saved?.height ?? 900,
-    x: saved?.x,
-    y: saved?.y,
+    ...bounds,
     minWidth: 960,
     minHeight: 600,
     show: false,
     backgroundColor: '#0b0b0c',
     // Windows: no menu bar strip over the terminal (Alt brings it back).
     autoHideMenuBar: IS_WIN,
-    webPreferences: {
-      contextIsolation: true,
-      sandbox: true,
-      nodeIntegration: false,
-      spellcheck: false,
-      // Alerts must keep arriving while the window is hidden.
-      backgroundThrottling: false,
-    },
+    webPreferences: { ...WEB_PREFERENCES },
   });
   if (saved?.maximized) win.maximize();
   win.once('ready-to-show', () => {
@@ -566,35 +858,16 @@ function createMainWindow(visible) {
   // The GPU setup as it really is once the page has drawn (read at start, before the GPU process runs, it says software).
   wc.once('did-finish-load', () => logEvent('gpu', app.getGPUFeatureStatus()));
 
-  // Main-frame navigations: OAuth goes to the browser, foreign sites too.
-  const guard = (e, url) => {
-    if (isOAuthAuthorize(url) && loopbackOk) {
-      e.preventDefault();
-      const nonce = newNonce();
-      const { browserUrl, original } = rewriteRedirect(url, nonce);
-      pendings.add(nonce, original ?? HOME_URL);
-      openExternal(browserUrl);
-      return;
-    }
-    if (!allowedInApp(url)) {
-      e.preventDefault();
-      openExternal(url);
-    }
-  };
-  wc.on('will-navigate', guard);
-  wc.on('will-redirect', guard);
+  guardWindow(win);
+  askBeforeLeaving(win);
 
-  // window.open / target=_blank. Pop-out panels open about:blank and render into
-  // it, so those need a real window; every other link goes to the browser.
-  wc.setWindowOpenHandler(({ url }) => {
-    if (!url || url === 'about:blank') {
-      return {
-        action: 'allow',
-        overrideBrowserWindowOptions: { backgroundColor: '#0b0b0c', webPreferences: { backgroundThrottling: false } },
-      };
-    }
-    openExternal(url);
-    return { action: 'deny' };
+  // The terminal could not be loaded (the connection dropped during a reload, a DNS blip): the start page, which
+  // retries by itself, rather than Chromium's error page with no way back.
+  wc.on('did-fail-load', (_e, code, description, url, isMainFrame) => {
+    // -3 is a navigation that was replaced or stopped, not a failure.
+    if (!isMainFrame || code === -3 || isStartPage(url) || win.isDestroyed()) return;
+    logEvent('page-load-failed', { code, description, url: forLog(url) });
+    win.loadFile(START_PAGE, { hash: 'failed' });
   });
 
   // A page that stops answering (a long script, a stalled GPU): logged with how long, and after
@@ -604,7 +877,7 @@ function createMainWindow(visible) {
   wc.on('unresponsive', () => {
     if (frozenAt) return;
     frozenAt = Date.now();
-    logEvent('page-unresponsive', { url: wc.getURL() });
+    logEvent('page-unresponsive', { url: forLog(wc.getURL()) });
     freezeTimer = setTimeout(async () => {
       if (!frozenAt || win.isDestroyed()) return;
       logEvent('page-still-unresponsive', { forMs: Date.now() - frozenAt });
@@ -644,19 +917,12 @@ function createMainWindow(visible) {
       wc.reload();
       notify(`${APP_NAME} reloaded`, 'The terminal stopped unexpectedly, so the app reloaded it.');
     } else {
-      win.loadFile(path.join(__dirname, 'index.html'), { hash: 'crashed' });
+      win.loadFile(START_PAGE, { hash: 'crashed' });
       showMain();
     }
   });
-  // Pop-out panels are drawn by the main page; once their page process is gone they
-  // have nothing left to show.
-  wc.on('did-create-window', (child) => {
-    child.webContents.on('render-process-gone', (_e, details) => {
-      if (details.reason !== 'clean-exit' && !child.isDestroyed()) child.close();
-    });
-  });
 
-  win.loadFile(path.join(__dirname, 'index.html'));
+  win.loadFile(START_PAGE);
   return win;
 }
 
@@ -712,6 +978,16 @@ if (!app.requestSingleInstanceLock()) {
 } else {
   app.on('second-instance', showMain);
 
+  // Anything that escapes in the main process is logged, not shown as Electron's raw error box.
+  process.on('uncaughtException', (e) => {
+    console.error('[backquant] uncaught:', e);
+    logEvent('main-error', { message: String(e?.message ?? e).slice(0, 300), stack: String(e?.stack ?? '').slice(0, 1200) });
+  });
+  process.on('unhandledRejection', (e) => {
+    console.error('[backquant] unhandled rejection:', e);
+    logEvent('main-rejection', { message: String(e?.message ?? e).slice(0, 300) });
+  });
+
   app.whenReady().then(async () => {
     // App Nap would stall the hidden page's timers (WebSocket keepalive and
     // reconnect). The Mac can still sleep; this only keeps the app awake-able.
@@ -737,15 +1013,35 @@ if (!app.requestSingleInstanceLock()) {
     const startHidden = process.argv.includes(HIDDEN_ARG);
     mainWindow = createMainWindow(!startHidden);
 
-    setTimeout(() => checkForUpdates(), 15_000);
-    setInterval(() => checkForUpdates(), UPDATE_CHECK_EVERY_MS);
+    setTimeout(() => checkPolicy().finally(() => checkForUpdates()), 15_000);
+    setInterval(() => checkPolicy().finally(() => checkForUpdates()), UPDATE_CHECK_EVERY_MS);
   });
 
   // Dock icon clicked while the window is hidden.
   app.on('activate', showMain);
-  app.on('before-quit', () => {
-    quitting = true;
+  // A quit (Cmd+Q, the tray, the menu, an update) first lets every window go, each page asked if it has work running:
+  // Electron would otherwise close the windows one by one and stop at the first page that holds on, the main window
+  // already gone.
+  app.on('before-quit', (e) => {
+    if (quitReady) {
+      quitting = true;
+      return;
+    }
+    e.preventDefault();
+    if (quitAsking) return;
+    quitAsking = leaveAllWindows('quit')
+      .then((ok) => {
+        if (!ok) return;
+        quitReady = true;
+        quitting = true;
+        app.quit();
+      })
+      .finally(() => {
+        quitAsking = null;
+      });
   });
+  // Quitting for real (not kept by a page): a wallet request still waiting is refused, not left to expire.
+  app.on('will-quit', () => walletRelay.close(`${APP_NAME} quit before your wallet answered.`));
   // The window only hides, so this fires only on a real quit.
   app.on('window-all-closed', () => app.quit());
 }

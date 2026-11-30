@@ -60,7 +60,10 @@ exports.default = async function afterPack(context) {
     await stampWindowsExe(context);
     return;
   }
-  if (context.electronPlatformName === 'darwin' && context.appOutDir.endsWith('mac-universal')) {
+  // A signed release (electron-builder.config.js, BQ_SIGN=1 with a certificate) is signed by electron-builder with
+  // the Developer ID after this hook; only an unsigned build is signed ad hoc here.
+  const signed = process.env.BQ_SIGN === '1' && !!process.env.CSC_LINK;
+  if (context.electronPlatformName === 'darwin' && !signed && context.appOutDir.endsWith('mac-universal')) {
     const appPath = path.join(context.appOutDir, `${context.packager.appInfo.productFilename}.app`);
     execFileSync('codesign', ['--force', '--deep', '--sign', '-', appPath], { stdio: 'inherit' });
   }

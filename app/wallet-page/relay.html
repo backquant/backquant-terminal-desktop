@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="bq-wallet-token" content="__TOKEN__">
+<title>BackQuant Terminal: your wallet</title>
+<link rel="stylesheet" href="/wallet/relay.css">
+</head>
+<body data-state="__STATE__">
+<main>
+  <header>
+    <h1>BackQuant Terminal</h1>
+    <p class="sub">Requests from the BackQuant desktop app, answered by the wallet in this browser.</p>
+  </header>
+
+  <section id="expired" class="card" hidden>
+    <h2>This page has expired</h2>
+    <p>It opens once, for the request the app made. Go back to BackQuant Terminal and try again: it opens a new one.</p>
+  </section>
+
+  <section id="wallets" class="card" hidden>
+    <h2>Choose your wallet</h2>
+    <p id="wallets-note">The wallets in this browser:</p>
+    <div id="wallet-list"></div>
+  </section>
+
+  <section id="nowallet" class="card" hidden>
+    <h2>No wallet in this browser</h2>
+    <p>Install a browser wallet (for example MetaMask or Rabby), or make the browser that has it your default browser. Then go back to BackQuant Terminal and try again.</p>
+  </section>
+
+  <section id="request" class="card" hidden>
+    <div class="row"><h2 id="req-title"></h2><span id="req-expiry" class="muted"></span></div>
+    <p id="req-what"></p>
+    <dl id="req-fields"></dl>
+    <p class="muted">Requested by the BackQuant desktop app. Your wallet shows the full request before you approve it.</p>
+    <div class="actions">
+      <button id="approve" type="button" class="primary">Continue in wallet</button>
+      <button id="decline" type="button">Decline</button>
+    </div>
+  </section>
+
+  <section id="idle" class="card" hidden>
+    <h2 id="idle-title">Waiting for the app</h2>
+    <p id="idle-text">Keep this page open while you connect in BackQuant Terminal. Requests appear here.</p>
+  </section>
+
+  <section id="closed" class="card" hidden>
+    <h2>Lost touch with the app</h2>
+    <p>BackQuant Terminal is closed or the request was finished there. You can close this page.</p>
+  </section>
+</main>
+<script src="/wallet/relay.js"></script>
+</body>
+</html>

@@ -19,8 +19,8 @@
   button { background: #1b1b1e; color: #e8e8ea; border: 1px solid #2e2e33; border-radius: 6px;
     padding: 6px 14px; font: inherit; cursor: pointer; }
   button:hover { background: #242428; }
-  body.offline .status, body.crashed .status { display: none; }
-  body.offline .err.net, body.crashed .err.crash { display: block; }
+  body.offline .status, body.crashed .status, body.updating .status { display: none; }
+  body.offline .err.net, body.crashed .err.crash, body.updating .err.update { display: block; }
 </style>
 </head>
 <body>
@@ -28,8 +28,11 @@
   <img src="logo.png" alt="" />
   <div class="status"><span class="spin"></span><span>Connecting to BackQuant Terminal...</span></div>
   <div class="err net">
-    <p>Can't reach BackQuant. Check your internet connection.</p>
+    <p id="net-text">Can't reach BackQuant right now. Trying again by itself.</p>
     <button id="retry">Try again</button>
+  </div>
+  <div class="err update">
+    <p>Installing the update. The app restarts by itself.</p>
   </div>
   <div class="err crash">
     <p>The terminal stopped unexpectedly several times in a row.</p>
@@ -51,23 +54,41 @@
     } catch { return false; } finally { clearTimeout(t); }
   }
 
+  // Each failed try waits a little longer (5 s up to 60 s), so a site that is down is not hammered.
+  let wait = 5000;
   async function go() {
     clearTimeout(timer);
     document.body.classList.remove('offline', 'crashed');
     if (await reachable()) { location.replace(HOME); return; }
+    document.getElementById('net-text').textContent = navigator.onLine
+      ? "Can't reach BackQuant right now. Trying again by itself."
+      : "You're offline. The terminal opens again as soon as you're back online.";
     document.body.classList.add('offline');
-    timer = setTimeout(go, 5000);
+    timer = setTimeout(go, wait);
+    wait = Math.min(60000, wait * 2);
   }
 
-  document.getElementById('retry').addEventListener('click', go);
-  document.getElementById('restart').addEventListener('click', go);
+  const tryNow = () => { wait = 5000; go(); };
+  document.getElementById('retry').addEventListener('click', tryNow);
+  document.getElementById('restart').addEventListener('click', tryNow);
   // The app opens this page at #crashed when the terminal keeps crashing
-  // (app/crash.js): wait for the user instead of loading it again.
+  // (app/crash.js): wait for the user instead of loading it again. At #update
+  // it is installing an update and quits by itself. At #failed the terminal
+  // could not be loaded: it waits a moment, then tries again.
   if (location.hash === '#crashed') {
     document.body.classList.add('crashed');
+  } else if (location.hash === '#update') {
+    document.body.classList.add('updating');
+  } else if (location.hash === '#quit') {
+    // The app is quitting: nothing to load.
   } else {
-    window.addEventListener('online', go);
-    go();
+    window.addEventListener('online', tryNow);
+    if (location.hash === '#failed') {
+      document.body.classList.add('offline');
+      timer = setTimeout(go, 3000);
+    } else {
+      go();
+    }
   }
 </script>
 </body>

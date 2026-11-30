@@ -1,0 +1,178 @@
+name: Release
+
+# A tag vX.Y.Z on main builds the macOS and Windows apps into a DRAFT release and checks that it has every file
+# the apps need. Nothing is published here: a person publishes the draft once it has been looked at.
+#
+# The build jobs run in the protected `release` environment: they wait for its required reviewer's approval, and
+# only then see its secrets (the signing certificates). Without a certificate a job builds unsigned, as before.
+# See SIGNING.md.
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build again, for example v0.4.0 (its release must still be a draft)"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  # The share of installs offered a new version at first (electron-updater's staged rollout). Raise it later with
+  # build/release-check.mjs stage (SIGNING.md, "Releasing").
+  ROLLOUT_PERCENT: ${{ vars.ROLLOUT_PERCENT || '20' }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      # The commit checked to be on main. The build jobs build exactly this commit, never the tag again: a tag moved
+      # while a build waits for approval changes nothing.
+      sha: ${{ steps.main.outputs.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The tag is on main and matches package.json
+        id: main
+        run: |
+          echo "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "not a release tag: $TAG"; exit 1; }
+          git fetch --quiet origin main
+          git merge-base --is-ancestor "$(git rev-parse HEAD)" origin/main || { echo "$TAG is not on main"; exit 1; }
+          v="v$(node -p "require('./package.json').version")"
+          [ "$v" = "$TAG" ] || { echo "package.json says $v, the tag is $TAG"; exit 1; }
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft -q .isDraft 2>/dev/null); then
+            [ "$draft" = "true" ] || { echo "$TAG is already published: release a new version instead"; exit 1; }
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+              --title "BackQuant Terminal ${TAG#v}" --notes "Draft. Write the notes before publishing."
+          fi
+
+  mac:
+    needs: prepare
+    runs-on: macos-latest
+    environment: release
+    permissions:
+      contents: write
+    outputs:
+      signed: ${{ steps.build.outputs.signed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm test
+      - name: Build (signed and notarised when the certificate is set)
+        id: build
+        env:
+          CSC_LINK: ${{ secrets.MAC_CERT_P12_BASE64 }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          if [ -n "$CSC_LINK" ]; then
+            export BQ_SIGN=1
+            export APPLE_API_KEY="$RUNNER_TEMP/apple-api-key.p8"
+            ( umask 077; printf '%s' "$APPLE_API_KEY_P8" > "$APPLE_API_KEY" )
+            echo "signed=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No signing certificate in the release environment: building unsigned, as before."
+            unset CSC_LINK CSC_KEY_PASSWORD
+            echo "signed=0" >> "$GITHUB_OUTPUT"
+          fi
+          npm run dist
+          if [ -n "${BQ_SIGN:-}" ]; then bash build/sign-dmg.sh; fi
+          rm -f "$RUNNER_TEMP/apple-api-key.p8"
+      - name: Attach to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNED: ${{ steps.build.outputs.signed }}
+        run: |
+          files=(release/BackQuant-Terminal.dmg)
+          if [ "$SIGNED" = "1" ]; then
+            node build/release-check.mjs stage release/latest-mac.yml "$ROLLOUT_PERCENT"
+            files+=(release/BackQuant-Terminal.zip release/BackQuant-Terminal.zip.blockmap release/latest-mac.yml)
+          fi
+          gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+
+  windows:
+    needs: prepare
+    runs-on: windows-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm test
+      - name: Build (signed with Azure Trusted Signing when it is set up)
+        shell: bash
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGN_ENDPOINT: ${{ vars.AZURE_SIGN_ENDPOINT }}
+          AZURE_SIGN_ACCOUNT: ${{ vars.AZURE_SIGN_ACCOUNT }}
+          AZURE_SIGN_PROFILE: ${{ vars.AZURE_SIGN_PROFILE }}
+          AZURE_PUBLISHER_NAME: ${{ vars.AZURE_PUBLISHER_NAME }}
+        run: |
+          if [ -n "$AZURE_CLIENT_SECRET" ]; then
+            export BQ_SIGN=1
+          else
+            echo "::warning::No Azure Trusted Signing set up: building unsigned, as before."
+          fi
+          npm run dist:win
+          node build/release-check.mjs stage release/latest.yml "$ROLLOUT_PERCENT"
+      - name: Attach to the draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$TAG" release/BackQuant-Terminal-Setup.exe release/BackQuant-Terminal-Setup.exe.blockmap \
+            release/latest.yml --clobber --repo "$GITHUB_REPOSITORY"
+
+  check:
+    needs: [prepare, mac, windows]
+    runs-on: ubuntu-latest
+    # Reads only, but a draft release is visible only to a token that can write.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - name: The draft has every file
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MAC_ZIP: ${{ needs.mac.outputs.signed == '1' && '--mac-zip' || '' }}
+        run: node build/release-check.mjs check "$TAG" $MAC_ZIP
