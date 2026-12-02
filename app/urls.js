@@ -30,13 +30,27 @@ function hostMatches(host, domain) {
   return host === domain || host.endsWith(`.${domain}`);
 }
 
+// Schemes a window's own document may use (the start page, a pop-out's blank page, a download's blob).
+const INTERNAL_SCHEMES = new Set(['about:', 'blob:', 'data:', 'file:']);
+// The only schemes handed to the system (shell.openExternal): the web, mail and Telegram (an alert channel's link).
+// Any other (a protocol handler of some other app: ms-msdt:, search-ms:, a custom one) is never passed on.
+const EXTERNAL_SCHEMES = new Set(['http:', 'https:', 'mailto:', 'tg:']);
+
+/** Whether a URL may be handed to the system's browser or app. */
+function externalAllowed(url) {
+  const u = parse(url);
+  return !!u && EXTERNAL_SCHEMES.has(u.protocol);
+}
+
 /** Pages allowed to replace the terminal in the main window: our own sites plus the
  *  sign-in and payment providers the account flows pass through. Anything else the
- *  main window lands on is handed to the default browser. */
+ *  main window lands on is handed to the default browser (or, for mail and Telegram
+ *  links, their app), never loaded in the app; a scheme of any other app is refused. */
 function allowedInApp(url) {
   const u = parse(url);
   if (!u) return true;
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') return true;
+  if (INTERNAL_SCHEMES.has(u.protocol)) return true;
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
   return IN_APP_DOMAINS.some((d) => hostMatches(u.hostname, d));
 }
 
@@ -73,6 +87,7 @@ module.exports = {
   LOOPBACK_PORT,
   LOOPBACK_CALLBACK,
   allowedInApp,
+  externalAllowed,
   isOAuthAuthorize,
   rewriteRedirect,
 };

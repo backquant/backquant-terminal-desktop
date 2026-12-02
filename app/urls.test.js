@@ -51,3 +51,24 @@ test('in-app hosts', () => {
     assert.ok(!allowedInApp(ext), ext);
   }
 });
+
+const { externalAllowed } = require('./urls');
+
+test('a link of another app never runs: only the web, mail and Telegram go to the system', () => {
+  for (const url of ['https://t.me/BackQuantBot?start=x', 'http://example.com', 'mailto:support@example.com', 'tg://resolve?domain=BackQuantBot']) {
+    assert.equal(externalAllowed(url), true, url);
+  }
+  for (const url of ['ms-msdt:/id PCWDiagnostic', 'search-ms:query=x', 'file:///etc/passwd', 'javascript:alert(1)', 'vscode://x', 'not a url']) {
+    assert.equal(externalAllowed(url), false, url);
+  }
+});
+
+test('the terminal window is never replaced by a tg:// or another app\'s link; its own blank and start pages stay', () => {
+  assert.equal(allowedInApp('tg://resolve?domain=BackQuantBot'), false);
+  assert.equal(allowedInApp('mailto:support@example.com'), false);
+  assert.equal(allowedInApp('ms-msdt:/id x'), false);
+  for (const url of ['about:blank', 'blob:https://terminal.backquant.com/1234', 'file:///Applications/x/index.html']) {
+    assert.equal(allowedInApp(url), true, url);
+  }
+  assert.equal(allowedInApp('https://t.me/BackQuantBot'), false);
+});

@@ -46,6 +46,7 @@ const {
   DOCS_URL,
   LOOPBACK_PORT,
   allowedInApp,
+  externalAllowed,
   isOAuthAuthorize,
   rewriteRedirect,
 } = require('./urls');
@@ -121,7 +122,30 @@ function forLog(url) {
 }
 
 function openExternal(url) {
+  // Only the web, mail and Telegram go to the system: a page never gets another app's protocol handler run.
+  if (!externalAllowed(url)) {
+    logEvent('external-refused', { url: forLog(url) });
+    return;
+  }
   shell.openExternal(url).catch((e) => console.error(`[backquant] could not open ${forLog(url)}:`, e.message));
+}
+
+/** Sign-in windows the terminal opens by name (window.open('', 'bq-schwab', ...): Schwab's, dxFeed's): opened blank,
+ *  sent to the provider's own site, and reporting back to the terminal by message, so they browse the web in the app
+ *  (as in 0.3.6). An unnamed blank window is a link's (Connect Telegram's) and goes to the browser. */
+const flowWindows = new WeakSet();
+
+/** A window opened blank for a link (window.open('') in the click, pointed at the link once the server answers: the
+ *  terminal's Connect Telegram) whose link went to the browser: closed, not left empty. A pop-out panel's blank page is
+ *  drawn into by the terminal, so it is never empty and never closed here. */
+function closeIfStillBlank(win) {
+  if (win === mainWindow || win.isDestroyed()) return;
+  win.webContents
+    .executeJavaScript('document.body ? document.body.childElementCount : 0', false)
+    .then((n) => {
+      if (n === 0 && !win.isDestroyed()) win.close();
+    })
+    .catch(() => {});
 }
 
 function notify(title, body) {
@@ -851,9 +875,12 @@ function guardWindow(win) {
       openExternal(browserUrl);
       return;
     }
+    // A named sign-in window follows its provider's pages (https only; never another app's scheme).
+    if (flowWindows.has(win) && /^https:/i.test(url)) return;
     if (!allowedInApp(url)) {
       e.preventDefault();
       openExternal(url);
+      if (!flowWindows.has(win)) closeIfStillBlank(win);
     }
   };
   wc.on('will-navigate', guard);
@@ -889,6 +916,7 @@ function guardWindow(win) {
   });
 
   wc.on('did-create-window', (child, details) => {
+    if (openKind(details.url) === 'popout' && details.frameName && details.frameName !== '_blank') flowWindows.add(child);
     guardWindow(child);
     askBeforeLeaving(child);
     if (openKind(details.url) === 'popout') {
