@@ -1,7 +1,7 @@
 {
   "name": "backquant-terminal-desktop",
   "productName": "BackQuant Terminal",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "description": "BackQuant Terminal",
   "author": "BackQuant",
   "private": true,

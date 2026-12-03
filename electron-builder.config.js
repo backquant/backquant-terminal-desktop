@@ -14,7 +14,9 @@
 
 const env = process.env;
 const signing = env.BQ_SIGN === '1';
-const macSigned = signing && !!env.CSC_LINK;
+// CSC_NAME + CSC_KEYCHAIN: the release workflow's own keychain holds the certificate (electron-builder 26.0.x unlocks
+// the keychain it makes from CSC_LINK with the .p12's password, so its own import always fails; fixed in 26.16.1).
+const macSigned = signing && (!!env.CSC_LINK || !!env.CSC_NAME);
 const AZURE = ['AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET', 'AZURE_SIGN_ENDPOINT', 'AZURE_SIGN_ACCOUNT', 'AZURE_SIGN_PROFILE', 'AZURE_PUBLISHER_NAME'];
 const azureSet = AZURE.filter((k) => !!env[k]);
 const winSigned = signing && azureSet.length === AZURE.length;
@@ -24,7 +26,7 @@ if (signing && azureSet.length > 0 && !winSigned) {
 }
 
 if (signing && process.platform === 'darwin' && !macSigned) {
-  throw new Error('BQ_SIGN=1 but CSC_LINK is not set: refusing to build an unsigned macOS release as a signed one.');
+  throw new Error('BQ_SIGN=1 but neither CSC_LINK nor CSC_NAME is set: refusing to build an unsigned macOS release as a signed one.');
 }
 
 /** @type {import('electron-builder').Configuration} */

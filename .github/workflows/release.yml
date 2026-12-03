@@ -95,14 +95,34 @@ jobs:
             export BQ_SIGN=1
             export APPLE_API_KEY="$RUNNER_TEMP/apple-api-key.p8"
             ( umask 077; printf '%s' "$APPLE_API_KEY_P8" > "$APPLE_API_KEY" )
+            # The certificate in a keychain of this run's own, as build/sign-dmg.sh does. electron-builder 26.0.x
+            # cannot import CSC_LINK itself (it unlocks its keychain with the .p12's password; fixed only in 26.16.1),
+            # so it signs from this keychain by name (CSC_NAME, CSC_KEYCHAIN) and never sees CSC_LINK.
+            KC="$RUNNER_TEMP/bq-signing.keychain-db"
+            KC_PASS="$(openssl rand -hex 24)"
+            security create-keychain -p "$KC_PASS" "$KC"
+            security set-keychain-settings -lut 7200 "$KC"
+            security unlock-keychain -p "$KC_PASS" "$KC"
+            ( umask 077; printf '%s' "$CSC_LINK" | base64 --decode > "$RUNNER_TEMP/cert.p12" )
+            security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$CSC_KEY_PASSWORD" -T /usr/bin/codesign -T /usr/bin/productbuild >/dev/null
+            security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PASS" "$KC" >/dev/null
+            rm -f "$RUNNER_TEMP/cert.p12"
+            security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+            security find-identity -v -p codesigning "$KC" | grep -q "Developer ID Application: BACKQUANT TERMINAL PTY LTD" \
+              || { echo "::error::The certificate is not a Developer ID Application identity of BACKQUANT TERMINAL PTY LTD"; exit 1; }
             echo "signed=1" >> "$GITHUB_OUTPUT"
           else
             echo "::warning::No signing certificate in the release environment: building unsigned, as before."
             unset CSC_LINK CSC_KEY_PASSWORD
             echo "signed=0" >> "$GITHUB_OUTPUT"
           fi
-          npm run dist
-          if [ -n "${BQ_SIGN:-}" ]; then bash build/sign-dmg.sh; fi
+          if [ -n "${BQ_SIGN:-}" ]; then
+            env -u CSC_LINK -u CSC_KEY_PASSWORD CSC_NAME="BACKQUANT TERMINAL PTY LTD (H97CQV6LG3)" CSC_KEYCHAIN="$KC" npm run dist
+            bash build/sign-dmg.sh
+            security delete-keychain "$KC" || true
+          else
+            npm run dist
+          fi
           rm -f "$RUNNER_TEMP/apple-api-key.p8"
       - name: Attach to the draft
         env:
