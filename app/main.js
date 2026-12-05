@@ -57,6 +57,7 @@ const { RELEASES_PAGE, compareVersions, fetchLatest, fetchPolicy, newerRelease, 
 const { readState: readStateFile, writeState: writeStateFile } = require('./state');
 const { fitBounds } = require('./bounds');
 const { openKind } = require('./windows');
+const { pauseWhenHidden } = require('./visibility');
 const { leaveQuestion } = require('./leave');
 const { WalletRelay, createWalletRoutes, walletOriginAllowed } = require('./wallet');
 const { barDelayMs, barText } = require('./walletBar');
@@ -106,6 +107,14 @@ function readState() {
 function writeState(patch) {
   writeStateFile(statePath(), patch);
 }
+
+// Help > Use Software Rendering, read at start: the GPU off, for a PC whose graphics driver stalls or freezes the
+// charts (a Windows ANGLE/D3D stall is a whole-window freeze). Saved, and applied on the next start.
+const SOFTWARE_RENDERING = readState().softwareRendering === true;
+if (SOFTWARE_RENDERING) app.disableHardwareAcceleration();
+// A hidden page is throttled as a background browser tab is (visibility.js), but never by Chromium's "intensive"
+// throttling (after five minutes hidden, timers wake once a minute): the alerts socket's keepalive keeps its pace.
+app.commandLine.appendSwitch('disable-features', 'IntensiveWakeUpThrottling');
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -616,6 +625,26 @@ function autostartItem() {
   };
 }
 
+/** Help > Use Software Rendering: saved, and applied when the app starts again (Chromium decides at start). */
+async function setSoftwareRendering(on) {
+  writeState({ softwareRendering: on });
+  logEvent('software-rendering', { on });
+  const { response } = await dialog.showMessageBox({
+    type: 'info',
+    buttons: ['Restart Now', 'Later'],
+    defaultId: 0,
+    cancelId: 1,
+    message: on ? 'Software rendering is on' : 'Software rendering is off',
+    detail: on
+      ? `${APP_NAME} draws without the graphics card from its next start. Use it if the charts freeze or the window stops responding.`
+      : `${APP_NAME} uses the graphics card again from its next start.`,
+  });
+  if (response === 0) {
+    app.relaunch();
+    app.quit();
+  }
+}
+
 /** Help > Save Diagnostics: the log, the versions, the GPU details and memory now, in one file. */
 async function saveDiagnostics() {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -634,6 +663,7 @@ async function saveDiagnostics() {
     `${APP_NAME} ${app.getVersion()}  Electron ${process.versions.electron}  Chrome ${process.versions.chrome}`,
     `${process.platform} ${os.release()} ${process.arch}, ${Math.round(os.totalmem() / 1024 ** 3)} GB memory, up ${Math.round(process.uptime() / 60)} min`,
     `Page: ${mainWindow && !mainWindow.isDestroyed() ? forLog(mainWindow.webContents.getURL()) : '-'}`,
+    `Rendering: ${SOFTWARE_RENDERING ? 'software (Help > Use Software Rendering)' : 'graphics card'}`,
     '',
     'GPU features:',
     JSON.stringify(app.getGPUFeatureStatus(), null, 2),
@@ -685,6 +715,7 @@ function rebuildMenus() {
     submenu: [
       { label: 'BackQuant Documentation', click: () => openExternal(DOCS_URL) },
       { type: 'separator' },
+      { label: 'Use Software Rendering', type: 'checkbox', checked: SOFTWARE_RENDERING, click: (item) => setSoftwareRendering(item.checked) },
       { label: 'Save Diagnostics...', click: () => saveDiagnostics() },
     ],
   };
@@ -780,7 +811,8 @@ const WEB_PREFERENCES = {
   sandbox: true,
   nodeIntegration: false,
   spellcheck: false,
-  // Alerts must keep arriving while the window is hidden.
+  // Never throttled while on screen (a pop-out on another screen keeps drawing). A page whose windows are all hidden or
+  // minimised is throttled like a background tab, its sockets and alerts untouched (visibility.js).
   backgroundThrottling: false,
   // Offers the trading site (and only it) the browser wallet. Sandboxed: no Node in any page or frame.
   preload: path.join(__dirname, 'preload.js'),
@@ -919,6 +951,8 @@ function guardWindow(win) {
     if (openKind(details.url) === 'popout' && details.frameName && details.frameName !== '_blank') flowWindows.add(child);
     guardWindow(child);
     askBeforeLeaving(child);
+    // An app window (its own terminal page) pauses its page while hidden; a pop-out counts for its opener's page.
+    if (openKind(details.url) === 'app') pauseWhenHidden(child, { openKind, log: logEvent });
     if (openKind(details.url) === 'popout') {
       // Pop-out panels are drawn by the page that opened them; once their page process is gone they have nothing
       // left to show.
@@ -946,7 +980,10 @@ function createMainWindow(visible) {
     backgroundColor: '#0b0b0c',
     // Windows: no menu bar strip over the terminal (Alt brings it back).
     autoHideMenuBar: IS_WIN,
-    webPreferences: { ...WEB_PREFERENCES },
+    // Started hidden (open at login, to the tray): the page loads as a hidden page, throttled and not painting. A
+    // window never shown is not one Chromium hides, so the page would otherwise draw every frame unseen.
+    paintWhenInitiallyHidden: !!visible,
+    webPreferences: { ...WEB_PREFERENCES, backgroundThrottling: !visible },
   });
   if (saved?.maximized) win.maximize();
   win.once('ready-to-show', () => {
@@ -980,6 +1017,7 @@ function createMainWindow(visible) {
 
   guardWindow(win);
   askBeforeLeaving(win);
+  pauseWhenHidden(win, { openKind, log: logEvent });
 
   // The terminal could not be loaded (the connection dropped during a reload, a DNS blip): the start page, which
   // retries by itself, rather than Chromium's error page with no way back.
@@ -1119,6 +1157,7 @@ if (!app.requestSingleInstanceLock()) {
       electron: process.versions.electron,
       chrome: process.versions.chrome,
       os: `${process.platform} ${os.release()} ${process.arch}`,
+      softwareRendering: SOFTWARE_RENDERING,
     });
     // The GPU process, utilities and helpers: a GPU process that dies blanks or freezes the charts.
     app.on('child-process-gone', (_e, details) => logEvent('child-process-gone', details));

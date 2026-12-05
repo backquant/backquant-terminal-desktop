@@ -8,7 +8,7 @@
   "main": "app/main.js",
   "scripts": {
     "start": "electron .",
-    "test": "node --test app/urls.test.js app/update.test.js app/crash.test.js app/callback.test.js app/loopback.test.js app/diag.test.js app/state.test.js app/bounds.test.js app/windows.test.js app/leave.test.js app/wallet.test.js app/walletBar.test.js build/release-check.test.mjs",
+    "test": "node --test app/urls.test.js app/update.test.js app/crash.test.js app/callback.test.js app/loopback.test.js app/diag.test.js app/state.test.js app/bounds.test.js app/windows.test.js app/leave.test.js app/wallet.test.js app/walletBar.test.js app/visibility.test.js build/release-check.test.mjs",
     "dist": "electron-builder --config electron-builder.config.js --mac --universal --publish never && bash build/make-dmg.sh",
     "dist:win": "electron-builder --config electron-builder.config.js --win nsis --x64 --publish never",
     "release:check": "node build/release-check.mjs"
