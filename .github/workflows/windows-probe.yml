@@ -31,7 +31,14 @@ jobs:
         run: |
           gh release download --repo $env:GITHUB_REPOSITORY --pattern 'BackQuant-Terminal-Setup.exe' --dir $env:RUNNER_TEMP
           Start-Process -FilePath "$env:RUNNER_TEMP\BackQuant-Terminal-Setup.exe" -ArgumentList '/S' -Wait
-          "EXE=$env:LOCALAPPDATA\Programs\BackQuant Terminal\BackQuant Terminal.exe" | Out-File -Append $env:GITHUB_ENV
+          # The one-click installer puts the app under Programs\<package name> and starts it: found where it is, and the
+          # copy it started closed, so the probe launches the only instance.
+          $exe = (Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter 'BackQuant Terminal.exe' | Select-Object -First 1).FullName
+          if (-not $exe) { throw 'the installer left no BackQuant Terminal.exe under LOCALAPPDATA\Programs' }
+          Start-Sleep -Seconds 5
+          Get-Process -Name 'BackQuant Terminal' -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Sleep -Seconds 3
+          "EXE=$exe" | Out-File -Append $env:GITHUB_ENV
         env:
           GH_TOKEN: ${{ github.token }}
       - name: Build this branch (unpacked, unsigned)
