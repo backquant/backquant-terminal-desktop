@@ -1,0 +1,51 @@
+# Windows freeze probe (repro branch only, never merged without the founder): the released app and this branch's build
+# run on screen, closed to the tray, opened again and minimised; per phase, seconds Windows reports the window hung and
+# CPU seconds per process type. Signed out (the terminal's sign-in page over the app); no secrets, no login.
+name: Windows freeze probe
+on:
+  push:
+    branches: ['repro/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [released, branch]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: matrix.variant == 'branch'
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install the released app (silent)
+        if: matrix.variant == 'released'
+        shell: pwsh
+        run: |
+          gh release download --repo $env:GITHUB_REPOSITORY --pattern 'BackQuant-Terminal-Setup.exe' --dir $env:RUNNER_TEMP
+          Start-Process -FilePath "$env:RUNNER_TEMP\BackQuant-Terminal-Setup.exe" -ArgumentList '/S' -Wait
+          "EXE=$env:LOCALAPPDATA\Programs\BackQuant Terminal\BackQuant Terminal.exe" | Out-File -Append $env:GITHUB_ENV
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Build this branch (unpacked, unsigned)
+        if: matrix.variant == 'branch'
+        shell: pwsh
+        run: |
+          npm ci --no-audit --no-fund
+          npx electron-builder --config electron-builder.config.js --win --dir --publish never
+          "EXE=$pwd\release\win-unpacked\BackQuant Terminal.exe" | Out-File -Append $env:GITHUB_ENV
+      - name: Probe
+        shell: pwsh
+        run: ./.github/probe/probe.ps1 -Exe $env:EXE -Label ${{ matrix.variant }} -Out probe-out
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: probe-${{ matrix.variant }}
+          path: probe-out
