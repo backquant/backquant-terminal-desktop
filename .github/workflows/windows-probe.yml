@@ -35,11 +35,23 @@ jobs:
         shell: pwsh
         run: |
           gh release download $env:PROBE_TAG --repo $env:GITHUB_REPOSITORY --pattern 'BackQuant-Terminal-Setup.exe' --dir $env:RUNNER_TEMP
-          Start-Process -FilePath "$env:RUNNER_TEMP\BackQuant-Terminal-Setup.exe" -ArgumentList '/S' -Wait
-          # The one-click installer puts the app under Programs\<package name> and starts it: found where it is, and the
-          # copy it started closed, so the probe launches the only instance.
-          $exe = (Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter 'BackQuant Terminal.exe' | Select-Object -First 1).FullName
-          if (-not $exe) { throw 'the installer left no BackQuant Terminal.exe under LOCALAPPDATA\Programs' }
+          $setup = Join-Path $env:RUNNER_TEMP 'BackQuant-Terminal-Setup.exe'
+          "installer: $((Get-Item $setup).Length) bytes"
+          $p = Start-Process -FilePath $setup -ArgumentList '/S' -PassThru -Wait
+          "installer exit code: $($p.ExitCode)"
+          # The one-click installer extracts under LOCALAPPDATA\Programs\<package name> and then starts the app; the
+          # installer process can end before the files are all there. Waited for the app itself (up to 3 min), not a guess.
+          $exe = $null; $sw = [Diagnostics.Stopwatch]::StartNew()
+          while (-not $exe -and $sw.Elapsed.TotalSeconds -lt 180) {
+            $exe = (Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter 'BackQuant Terminal.exe' -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+            if (-not $exe) { Start-Sleep -Seconds 2 }
+          }
+          if (-not $exe) {
+            'LOCALAPPDATA\Programs after 3 min:'; Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Depth 2 -ErrorAction SilentlyContinue | ForEach-Object FullName
+            'Processes:'; Get-Process | Where-Object { $_.ProcessName -match 'BackQuant|Setup|Un_' } | Format-Table ProcessName, Id -AutoSize
+            throw 'the installer left no BackQuant Terminal.exe under LOCALAPPDATA\Programs'
+          }
+          "installed: $exe after $([int]$sw.Elapsed.TotalSeconds) s"
           Start-Sleep -Seconds 5
           Get-Process -Name 'BackQuant Terminal' -ErrorAction SilentlyContinue | Stop-Process -Force
           Start-Sleep -Seconds 3
