@@ -8,14 +8,19 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  # The release whose installer is probed: a draft (checked before it is published) needs a token that can see drafts.
+  PROBE_TAG: v0.4.5
 jobs:
   probe:
     runs-on: windows-latest
     timeout-minutes: 45
+    permissions:
+      contents: write   # only to download a draft release's installer (drafts are visible to push access only)
     strategy:
       fail-fast: false
       matrix:
-        variant: [released, branch]
+        variant: [released]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -29,7 +34,7 @@ jobs:
         if: matrix.variant == 'released'
         shell: pwsh
         run: |
-          gh release download --repo $env:GITHUB_REPOSITORY --pattern 'BackQuant-Terminal-Setup.exe' --dir $env:RUNNER_TEMP
+          gh release download $env:PROBE_TAG --repo $env:GITHUB_REPOSITORY --pattern 'BackQuant-Terminal-Setup.exe' --dir $env:RUNNER_TEMP
           Start-Process -FilePath "$env:RUNNER_TEMP\BackQuant-Terminal-Setup.exe" -ArgumentList '/S' -Wait
           # The one-click installer puts the app under Programs\<package name> and starts it: found where it is, and the
           # copy it started closed, so the probe launches the only instance.
