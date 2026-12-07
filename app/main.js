@@ -23,6 +23,7 @@
 
 const {
   app,
+  autoUpdater: nativeUpdater,
   BrowserWindow,
   Menu,
   dialog,
@@ -1181,6 +1182,15 @@ if (!app.requestSingleInstanceLock()) {
   // A quit (Cmd+Q, the tray, the menu, an update) first lets every window go, each page asked if it has work running:
   // Electron would otherwise close the windows one by one and stop at the first page that holds on, the main window
   // already gone.
+  // An update installing (Update Now, or one installing on quit): Electron closes every window FIRST and only then
+  // quits (Apple's updater on macOS), and the main window's close hides it to the tray unless the app is quitting, so
+  // the windows never closed, the app never quit and the update never installed (0.4.4/0.4.5 on macOS: "Update Now
+  // does nothing"). Electron says so here, before the first window closes, whenever the install really starts.
+  nativeUpdater.on('before-quit-for-update', () => {
+    logEvent('update-quitting', {});
+    quitReady = true;
+    quitting = true;
+  });
   app.on('before-quit', (e) => {
     if (quitReady) {
       quitting = true;
