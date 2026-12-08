@@ -10,7 +10,7 @@ permissions:
   contents: read
 env:
   # The release whose installer is probed: a draft (checked before it is published) needs a token that can see drafts.
-  PROBE_TAG: v0.4.5
+  PROBE_TAG: v0.4.6
 jobs:
   probe:
     runs-on: windows-latest
