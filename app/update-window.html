@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
+<title>Updating BackQuant Terminal</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0b0c; color: #e8e8ea;
+    font: 13px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+    -webkit-user-select: none; user-select: none; cursor: default; }
+  main { box-sizing: border-box; height: 100%; padding: 22px 24px; display: flex; flex-direction: column; gap: 12px; }
+  header { display: flex; align-items: center; gap: 12px; }
+  img { width: 32px; height: 32px; opacity: .92; }
+  h1 { margin: 0; font-size: 14px; font-weight: 600; }
+  #what { color: #8a8a90; }
+  .bar { height: 4px; background: #1f1f23; overflow: hidden; }
+  .fill { height: 100%; width: 0; background: #e8e8ea; transition: width .25s linear; }
+  body.waiting .fill { width: 30%; animation: w 1.2s ease-in-out infinite; }
+  @keyframes w { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+  #line { color: #b9b9be; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body class="waiting">
+<main>
+  <header><img src="logo.png" alt="" /><div><h1>BackQuant Terminal</h1><div id="what">Getting the update ready</div></div></header>
+  <div class="bar"><div class="fill" id="fill"></div></div>
+  <div id="line">Starting</div>
+</main>
+<script>
+  // Set by the app (main.js, executeJavaScript): { what, line, percent (0-100, or null while it cannot say) }.
+  window.bqShow = (s) => {
+    document.getElementById('what').textContent = s.what;
+    document.getElementById('line').textContent = s.line;
+    const known = typeof s.percent === 'number';
+    document.body.classList.toggle('waiting', !known);
+    document.getElementById('fill').style.width = known ? `${Math.max(0, Math.min(100, s.percent))}%` : '';
+  };
+</script>
+</body>
+</html>
