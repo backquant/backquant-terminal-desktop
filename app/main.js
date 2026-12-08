@@ -59,6 +59,7 @@ const { readState: readStateFile, writeState: writeStateFile } = require('./stat
 const { fitBounds } = require('./bounds');
 const { openKind } = require('./windows');
 const { pauseWhenHidden } = require('./visibility');
+const { progressLine, updatedFrom } = require('./updateProgress');
 const { leaveQuestion } = require('./leave');
 const { WalletRelay, createWalletRoutes, walletOriginAllowed } = require('./wallet');
 const { barDelayMs, barText } = require('./walletBar');
@@ -456,18 +457,62 @@ async function latestUpdate() {
   return newerRelease(await fetchLatest(), app.getVersion(), process.platform);
 }
 
+// ---------------------------------------------------------------------------
+// The update window: what is happening while an update downloads and installs, on top whether or not the terminal
+// window is shown (it may sit in the tray), so nobody is left wondering. Closing it hides it; the update goes on.
+// ---------------------------------------------------------------------------
+
+let updateWin = null;
+
+function showUpdateWindow(state) {
+  if (!updateWin || updateWin.isDestroyed()) {
+    updateWin = new BrowserWindow({
+      title: `Updating ${APP_NAME}`,
+      width: 440,
+      height: 158,
+      useContentSize: true,
+      resizable: false,
+      maximizable: false,
+      fullscreenable: false,
+      show: false,
+      backgroundColor: '#0b0b0c',
+      autoHideMenuBar: true,
+      webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false },
+    });
+    updateWin.setMenuBarVisibility(false);
+    updateWin.loadFile(path.join(__dirname, 'update-window.html'));
+    updateWin.once('ready-to-show', () => updateWin && !updateWin.isDestroyed() && updateWin.show());
+    updateWin.on('closed', () => { updateWin = null; });
+  }
+  const win = updateWin;
+  const send = () => win.isDestroyed() || win.webContents.executeJavaScript(`window.bqShow(${JSON.stringify(state)})`).catch(() => {});
+  if (win.webContents.isLoading()) win.webContents.once('did-finish-load', send);
+  else send();
+}
+
+function closeUpdateWindow() {
+  if (updateWin && !updateWin.isDestroyed()) updateWin.close();
+  updateWin = null;
+}
+
 /** Download the update (checked against the release's sha512, and on a signed build its publisher), then install
  *  it silently and restart, once the terminal page has let go (leaveTerminal). A failure offers the download page. */
 async function installUpdate(update) {
   const up = updater();
-  const progress = (p) => mainWindow?.setProgressBar(Math.min(1, Math.max(0, (p.percent || 0) / 100)));
-  notify(`Updating ${APP_NAME}`, `Downloading ${update.version}. The app restarts by itself when it is ready.`);
+  const what = `Downloading version ${update.version}`;
+  const progress = (p) => {
+    mainWindow?.setProgressBar(Math.min(1, Math.max(0, (p.percent || 0) / 100)));
+    showUpdateWindow({ what, line: progressLine(p), percent: Number.isFinite(p.percent) ? p.percent : null });
+  };
+  showUpdateWindow({ what, line: progressLine(null), percent: null });
+  logEvent('update-download', { version: update.version });
   up.on('download-progress', progress);
   try {
     await up.downloadUpdate();
   } catch (e) {
     console.error('[backquant] update download failed:', e.message);
     logEvent('update-download-failed', { version: update.version, message: String(e?.message ?? e).slice(0, 300) });
+    closeUpdateWindow();
     const { response } = await dialog.showMessageBox({
       type: 'warning',
       message: 'Could not install the update',
@@ -489,7 +534,9 @@ async function installUpdate(update) {
  *  it installs when the app next quits. */
 async function installDownloaded(version) {
   const up = updater();
+  showUpdateWindow({ what: `Version ${version} is downloaded`, line: 'Closing the terminal to install it', percent: 100 });
   if (!(await leaveAllWindows('update'))) {
+    closeUpdateWindow();
     up.autoInstallOnAppQuit = true;
     updateWaiting = version;
     notify(`${APP_NAME} ${version} is ready`, 'It installs the next time you quit the app.');
@@ -500,15 +547,33 @@ async function installDownloaded(version) {
   // Every window has let go: the quit the installer makes goes ahead without asking again.
   quitReady = true;
   // Silent install, then start the new version. Should the installer not take over, the terminal comes back.
-  setTimeout(() => {
+  showUpdateWindow({
+    what: `Installing version ${version}`,
+    line: IS_WIN ? `The installer opens, then ${APP_NAME} reopens by itself` : `${APP_NAME} reopens by itself in a few seconds`,
+    percent: null,
+  });
+  setTimeout(async () => {
     if (mainWindow && !mainWindow.isDestroyed() && isStartPage(mainWindow.webContents.getURL())) {
       logEvent('update-install-did-not-start', { version });
       quitReady = false;
       quitting = false;
+      closeUpdateWindow();
       mainWindow.loadURL(HOME_URL);
+      // Said, never left silent: the trader knows the update did not install and how to get it.
+      const { response } = await dialog.showMessageBox({
+        type: 'warning',
+        message: 'The update did not install',
+        detail: `${APP_NAME} is still on ${app.getVersion()}. Quit it (it installs on quit), or download ${version} from the release page.`,
+        buttons: ['Open Download Page', 'OK'],
+        defaultId: 1,
+        cancelId: 1,
+      });
+      if (response === 0) openExternal(RELEASES_PAGE);
     }
   }, 90_000);
-  up.quitAndInstall(true, true);
+  // Windows: the installer shows its own progress window (one click, no questions), so there is no blank wait while
+  // it runs; macOS installs in a few seconds without one. Both start the new version when done.
+  up.quitAndInstall(!IS_WIN, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -872,7 +937,8 @@ function closeAsking(win, reason) {
  *  (the windows already closed stay closed; the main window keeps the terminal). */
 async function leaveAllWindows(reason) {
   for (const win of BrowserWindow.getAllWindows()) {
-    if (win === mainWindow || win.isDestroyed()) continue;
+    // The update window stays: it is what tells the trader the update is under way.
+    if (win === mainWindow || win === updateWin || win.isDestroyed()) continue;
     if (!(await closeAsking(win, reason))) return false;
   }
   return leaveTerminal(reason);
@@ -1160,6 +1226,14 @@ if (!app.requestSingleInstanceLock()) {
       os: `${process.platform} ${os.release()} ${process.arch}`,
       softwareRendering: SOFTWARE_RENDERING,
     });
+    // The first start after an update says so (and the log records from which version), so nobody has to wonder.
+    const lastVersion = readState().lastVersion;
+    const from = updatedFrom(lastVersion, app.getVersion(), compareVersions);
+    if (from) {
+      logEvent('updated', { from, to: app.getVersion() });
+      notify(`${APP_NAME} updated to ${app.getVersion()}`, `The update from ${from} installed. Everything else is as you left it.`);
+    }
+    if (lastVersion !== app.getVersion()) writeState({ lastVersion: app.getVersion() });
     // The GPU process, utilities and helpers: a GPU process that dies blanks or freezes the charts.
     app.on('child-process-gone', (_e, details) => logEvent('child-process-gone', details));
     setInterval(() => logEvent('metrics', summarizeMetrics(app.getAppMetrics())), METRICS_EVERY_MS);
