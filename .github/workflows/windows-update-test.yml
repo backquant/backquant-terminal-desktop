@@ -1,0 +1,41 @@
+# Windows update test (repro branch only, never merged without the founder): the app's own Update Now, from 0.9.0 to
+# 0.9.1 served by a local feed, with photos of the update window and the installer. No secrets, no signing.
+name: Windows update test
+on:
+  push:
+    branches: ['repro/**']
+    paths: ['.github/update-test/**', '.github/workflows/windows-update-test.yml']
+permissions:
+  contents: read
+jobs:
+  update:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install
+        shell: pwsh
+        run: npm ci --no-audit --no-fund
+      - name: Build 0.9.0 and 0.9.1 installers
+        shell: pwsh
+        run: |
+          foreach ($v in @(@('0.9.0', 'cur'), @('0.9.1', 'new'))) {
+            $env:TEST_VERSION = $v[0]; $env:TEST_OUT = "$pwd\ut\$($v[1])"
+            npx electron-builder --config .github/update-test/test-config.js --win nsis --x64 --publish never
+            if ($LASTEXITCODE -ne 0) { throw "build $($v[0]) failed" }
+          }
+          Get-ChildItem ut\cur, ut\new -File | ForEach-Object { "$($_.Directory.Name)\$($_.Name) $($_.Length)" }
+      - name: Update through Update Now
+        shell: powershell
+        run: .\.github\update-test\update-test.ps1 -Cur ut\cur -New ut\new -Out ut-out
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: windows-update-test
+          path: ut-out
